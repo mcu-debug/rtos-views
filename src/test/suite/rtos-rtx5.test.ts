@@ -93,6 +93,9 @@ suite('RTX5 provider', () => {
         assert.deepStrictEqual(target.reads, [64]);
         target.memory.fill(0xcc, 4);
         assert.match(await target.render(), /53 % \(68\)/); // All fill intact up to SP.
+        target.thread.stack_size = 400;
+        target.thread.sp = base + 168;
+        assert.match(await target.render(), /58 % \(232 \/ 400\)/);
     });
 
     test('distinguishes exhausted fill from a missing magic word', async () => {
@@ -168,20 +171,24 @@ suite('RTX5 provider', () => {
 
     test('deduplicates TCB addresses and reads only allocated control blocks inside the common pool', async () => {
         // The linker section, object pool and idle pointer all reference the first TCB.
+        target.symbols['((osRtxThread_t *)0x00001000)[0]'] = target.thread;
+        target.symbols['(osRtxThread_t*)0x00001000'] = target.thread;
+        target.symbols['(osRtxThread_t*)0x00001050'] = { ...target.thread, name: '"MPI worker"' };
         target.symbols.os_cb_sections = { start: 0x1000, end: 0x1050 };
         target.symbols['osRtxInfo.mpi'] = { thread: 0x3000 };
-        target.symbols['*(osRtxMpInfo_t *)0x00003000'] = {
-            block_base: 0x1000, block_lim: 0x1050, block_size: 80, max_blocks: 1,
+        target.symbols['osRtxInfo.mpi.thread'] = {
+            block_base: 0x1000, block_lim: 0x10a0, block_size: 80, max_blocks: 2,
         };
         target.symbols['osRtxInfo.mem'] = { common: 0x5000 };
         target.symbols['*(uint32_t *)0x00005000'] = 192;
         target.symbols['*(uint32_t (*)[3])(0x00005008)'] = { next: 0x5060, info: 88 | 1, id: 0xf1 };
         target.symbols['*(uint32_t (*)[3])(0x00005060)'] = { next: 0x50b8, info: 0, id: 0xf1 };
-        target.symbols['*(osRtxThread_t *)0x00005010'] = { ...target.thread, name: '"pooled worker"' };
+        target.symbols['(osRtxThread_t *)0x00005010'] = { ...target.thread, name: '"pooled worker"' };
         const html = await target.render();
         assert.match(html, /0x00005010/);
         assert.match(html, /pooled worker/);
-        assert.deepStrictEqual(target.reads, [64, 64]);
+        assert.match(html, /MPI worker/);
+        assert.deepStrictEqual(target.reads, [64, 64, 64]);
     });
 
     test('completes and retries refresh after an unsupported kernel version', async () => {
