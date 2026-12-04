@@ -24,7 +24,9 @@ Here is an example of a FreeRTOS view with some information missing. We generall
 Here is an example of a uC/OS-III RTOS view
 ![uC/OS-III](./images/uCOS-III.png)
 
-Here is an example of an RTX5 RTOS view
+The RTX5 view lists threads by control block address. Select **Current SP** to see a thread's stack bounds and size.
+The screenshot below shows an earlier version of the view.
+
 ![RTX5](./images/RTX5.png)
 
 Here is an example of an eCos view
