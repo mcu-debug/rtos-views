@@ -22,14 +22,20 @@ class RtxTarget {
         'osRtxInfo.mem': { common: 0 },
         'osRtxInfo.thread.idle': 0x1000,
         'osRtxInfo.timer.thread': 0,
+        'osRtxInfo.thread.run.curr': 0,
+        'osRtxInfo.thread.ready.thread_list': 0,
+        'osRtxInfo.thread.delay_list': 0,
+        'osRtxInfo.thread.wait_list': 0,
         'sizeof(osRtxThread_t)': 80,
         '*(osRtxThread_t *)0x00001000': this.thread,
         '$xpsr': 0,
         '$psp': 0,
     };
     readonly reads: number[] = [];
+    readonly tcbReads: number[] = [];
     private readonly unexpected: string[] = [];
     memory = Buffer.alloc(256);
+    memoryBase = base;
     private readonly viewer = new RTOSRTX5(this as unknown as DebugSession);
 
     constructor() {
@@ -40,7 +46,7 @@ class RtxTarget {
     async customRequest(command: string, args: any) {
         if (command === 'readMemory') {
             this.reads.push(args.count);
-            const offset = Number(args.memoryReference) - base;
+            const offset = Number(args.memoryReference) - this.memoryBase;
             return { address: args.memoryReference, data: this.memory.subarray(offset, offset + args.count).toString('base64') };
         }
         if (command === 'variables') {
@@ -53,6 +59,10 @@ class RtxTarget {
                 ({ name, value: String(value), variablesReference: 0 })) };
         }
         assert.strictEqual(command, 'evaluate');
+        const tcb = /^\*\(osRtxThread_t \*\)(0x[\da-f]+)$/i.exec(args.expression);
+        if (tcb) {
+            this.tcbReads.push(Number(tcb[1]));
+        }
         const value = this.symbols[args.expression];
         if (value === undefined) {
             if (args.expression !== 'os_cb_sections' && args.expression !== 'TZ_InitContextSystem_S') {
@@ -129,10 +139,12 @@ suite('RTX5 provider', () => {
     });
 
     test('validates both stack boundaries before reading memory', async () => {
-        for (const sp of [base, base - 4]) {
-            target.thread.sp = sp;
-            assert.match(await target.render(), /Stack Overrun/);
-        }
+        target.thread.sp = base;
+        assert.match(await target.render(), /100 % \(128\) — Stack Overrun/);
+        target.thread.sp = base - 4;
+        const overrun = await target.render();
+        assert.match(overrun, /103 % \(132 \/ 128\)/);
+        assert.match(overrun, /103 % \(132\) — Stack Overrun/);
         target.thread.sp = base + 132;
         const html = await target.render();
         assert.match(html, /unknown/);
@@ -170,25 +182,88 @@ suite('RTX5 provider', () => {
     });
 
     test('deduplicates TCB addresses and reads only allocated control blocks inside the common pool', async () => {
-        // The linker section, object pool and idle pointer all reference the first TCB.
-        target.symbols['((osRtxThread_t *)0x00001000)[0]'] = target.thread;
-        target.symbols['(osRtxThread_t*)0x00001000'] = target.thread;
-        target.symbols['(osRtxThread_t*)0x00001050'] = { ...target.thread, name: '"MPI worker"' };
+        // The linker section, object pool, idle pointer and ready list all reference the first TCB.
+        target.symbols['*(osRtxThread_t *)0x00001050'] = { ...target.thread, name: '"MPI worker"' };
+        target.symbols['osRtxInfo.thread.ready.thread_list'] = 0x1000;
         target.symbols.os_cb_sections = { start: 0x1000, end: 0x1050 };
         target.symbols['osRtxInfo.mpi'] = { thread: 0x3000 };
-        target.symbols['osRtxInfo.mpi.thread'] = {
+        target.symbols['*(osRtxMpInfo_t *)0x00003000'] = {
             block_base: 0x1000, block_lim: 0x10a0, block_size: 80, max_blocks: 2,
         };
         target.symbols['osRtxInfo.mem'] = { common: 0x5000 };
         target.symbols['*(uint32_t *)0x00005000'] = 192;
         target.symbols['*(uint32_t (*)[3])(0x00005008)'] = { next: 0x5060, info: 88 | 1, id: 0xf1 };
         target.symbols['*(uint32_t (*)[3])(0x00005060)'] = { next: 0x50b8, info: 0, id: 0xf1 };
-        target.symbols['(osRtxThread_t *)0x00005010'] = { ...target.thread, name: '"pooled worker"' };
+        target.symbols['*(osRtxThread_t *)0x00005010'] = { ...target.thread, name: '"pooled worker"' };
         const html = await target.render();
         assert.match(html, /0x00005010/);
         assert.match(html, /pooled worker/);
         assert.match(html, /MPI worker/);
+        assert.deepStrictEqual(target.tcbReads.sort((a, b) => a - b), [0x1000, 0x1050, 0x5010]);
         assert.deepStrictEqual(target.reads, [64, 64, 64]);
+    });
+
+    test('follows scheduler links for external TCBs, including intersecting and cyclic lists', async () => {
+        const run = 0x30001000, ready = 0x30001100, shared = 0x30001200, delay = 0x30001300;
+        const wait = 0x30001400, waitNext = 0x30001500;
+        target.memoryBase = 0xc0002000;
+        target.memory = Buffer.alloc(6 * target.thread.stack_size);
+        let stackBase = target.memoryBase;
+        const add = (address: number, state: number, threadNext = 0, delayNext = 0) => {
+            const offset = stackBase - target.memoryBase;
+            target.memory.writeUInt32LE(magic, offset);
+            target.memory.fill(0xcc, offset + 4, offset + 7);
+            target.symbols[`*(osRtxThread_t *)0x${address.toString(16)}`] = {
+                ...target.thread, state, thread_next: threadNext, delay_next: delayNext,
+                stack_mem: stackBase, sp: stackBase + 64,
+            };
+            stackBase += target.thread.stack_size;
+        };
+        add(run, 2);
+        add(ready, 1, shared);
+        add(shared, 1, ready, delay);
+        add(delay, 0x13);
+        add(wait, 0x33, 0, waitNext);
+        add(waitNext, 0x33);
+        target.symbols['osRtxInfo.thread.idle'] = 0;
+        target.symbols['osRtxInfo.thread.run.curr'] = run;
+        target.symbols['osRtxInfo.thread.ready.thread_list'] = ready;
+        target.symbols['osRtxInfo.thread.delay_list'] = shared;
+        target.symbols['osRtxInfo.thread.wait_list'] = wait;
+        const expected = [run, ready, shared, delay, wait, waitNext];
+        const html = await target.render();
+        assert.strictEqual(html.match(/97 % \(125\)/g)?.length, expected.length); // Three fill bytes per external stack.
+        for (const address of expected) {
+            assert.strictEqual(html.split(`0x${address.toString(16)}`).length - 1, 1);
+        }
+        assert.deepStrictEqual(target.tcbReads.sort((a, b) => a - b), expected);
+
+        target.symbols['osRtxInfo.thread.wait_list'] = 0;
+        assert.doesNotMatch(await target.render(), /0x30001400|0x30001500/);
+    });
+
+    test('renders fallback cells when the adapter omits name and priority', async () => {
+        const { name: _name, priority: _priority, ...partial } = target.thread;
+        target.symbols['*(osRtxThread_t *)0x00001000'] = partial;
+        const html = await target.render();
+        assert.match(html, /&lt;OS Idle&gt;/);
+        assert.match(html, /threads-cell-priority[^>]*>unknown</);
+    });
+
+    test('clears rows for inactive and error states before a subsequent failed refresh', async () => {
+        const state = '(uint8_t)(osRtxInfo.kernel.state)';
+        for (const inactive of [0, 5]) {
+            target.symbols[state] = 2;
+            assert.match(await target.render(), /worker/);
+            target.tcbReads.length = 0;
+            target.symbols[state] = inactive;
+            assert.match(await target.render(), /No RTX5 threads detected/);
+            assert.deepStrictEqual(target.tcbReads, []);
+            target.symbols[state] = 255;
+            const stale = await target.render();
+            assert.match(stale, /Unable to collect/);
+            assert.doesNotMatch(stale, /worker/);
+        }
     });
 
     test('completes and retries refresh after an unsupported kernel version', async () => {
