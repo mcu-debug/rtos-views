@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **New:** Support for Ada tasks of GNAT bareboard runtimes (light-tasking and embedded profiles)
+- RTX5 now shows threads with application-supplied control blocks outside the RTX memory pools and linker section. The stack view calculates peak usage from consecutive fill bytes after the four-byte guard and flags stack overruns.
 
 ## 0.0.17 - Oct 20, 2026
 
