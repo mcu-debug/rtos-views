@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/naming-convention */
 import * as assert from 'assert';
 import type { DebugSession } from 'vscode';
+import type { DebugProtocol } from '@vscode/debugprotocol';
 import { RTOSBase } from '../../rtos/rtos-common';
 import { RTOSRTX5 } from '../../rtos/rtos-rtx5';
 
@@ -28,11 +29,16 @@ class RtxTarget {
         'osRtxInfo.thread.wait_list': 0,
         'sizeof(osRtxThread_t)': 80,
         '*(osRtxThread_t *)0x00001000': this.thread,
-        '$xpsr': 0,
+        '$xpsr': '[ Z C GE=0 EXC=0 T ]',
+        '($xpsr & 0x1ff)': 0,
         '$psp': 0,
     };
     readonly reads: number[] = [];
     readonly tcbReads: number[] = [];
+    readonly scopes: DebugProtocol.Scope[] = [];
+    readonly registerGroups = new Map<number, DebugProtocol.Variable[]>();
+    readonly registerExpressions: string[] = [];
+    rejectHexFormat = false;
     private readonly unexpected: string[] = [];
     memory = Buffer.alloc(256);
     memoryBase = base;
@@ -44,12 +50,23 @@ class RtxTarget {
     }
 
     async customRequest(command: string, args: any) {
+        if (this.rejectHexFormat && args.format?.hex) {
+            throw new Error('Value formatting is unsupported');
+        }
+        if (command === 'scopes') {
+            return { scopes: this.scopes };
+        }
         if (command === 'readMemory') {
             this.reads.push(args.count);
             const offset = Number(args.memoryReference) - this.memoryBase;
             return { address: args.memoryReference, data: this.memory.subarray(offset, offset + args.count).toString('base64') };
         }
         if (command === 'variables') {
+            const registers = this.registerGroups.get(args.variablesReference);
+            if (registers) {
+                assert.strictEqual(args.format?.hex, this.rejectHexFormat ? undefined : true);
+                return { variables: registers };
+            }
             const fields = Object.values(this.symbols)[args.variablesReference - 1];
             if (fields === this.config) {
                 // A refresh must wait for the flags before inspecting any thread.
@@ -59,13 +76,16 @@ class RtxTarget {
                 ({ name, value: String(value), variablesReference: 0 })) };
         }
         assert.strictEqual(command, 'evaluate');
+        if (args.expression.includes('$')) {
+            this.registerExpressions.push(args.expression);
+        }
         const tcb = /^\*\(osRtxThread_t \*\)(0x[\da-f]+)$/i.exec(args.expression);
         if (tcb) {
             this.tcbReads.push(Number(tcb[1]));
         }
         const value = this.symbols[args.expression];
         if (value === undefined) {
-            if (args.expression !== 'os_cb_sections' && args.expression !== 'TZ_InitContextSystem_S') {
+            if (args.expression !== 'os_cb_sections' && args.expression !== 'TZ_InitContextSystem_S' && !args.expression.includes('$')) {
                 this.unexpected.push(args.expression);
             }
             throw new Error(`Unknown expression: ${args.expression}`);
@@ -154,15 +174,80 @@ suite('RTX5 provider', () => {
 
     test('selects the running PSP and keeps current use unknown in system exceptions', async () => {
         target.thread.state = 2;
-        assert.match(await target.render(), /50 % \(64 \/ 128\)/); // PSP is zero, use saved SP.
+        const saved = await target.render(); // PSP is zero, use saved SP.
+        assert.match(saved, /50 % \(64 \/ 128\)/);
+        assert.match(saved, /0x00002040 \(saved\)/);
         target.symbols.$psp = base + 104;
         assert.match(await target.render(), /18 % \(24 \/ 128\)/);
-        target.symbols.$xpsr = 11;
+        target.symbols['($xpsr & 0x1ff)'] = 16;
+        assert.match(await target.render(), /18 % \(24 \/ 128\)/);
+        target.symbols['($xpsr & 0x1ff)'] = '<unavailable>';
+        assert.match(await target.render(), /50 % \(64 \/ 128\)/);
+        target.symbols['($xpsr & 0x1ff)'] = 11;
         const html = await target.render();
         assert.match(html, /unknown/);
+        assert.doesNotMatch(html, /\(saved\)/);
         assert.match(html, /97 % \(125\)/);
         assert.doesNotMatch(html, /50 % \(64 \/ 128\)/);
-        assert.deepStrictEqual(target.reads, [64, 104, 64]);
+        assert.deepStrictEqual(target.reads, [64, 104, 104, 64, 64]);
+    });
+
+    test('reads a nested DAP register scope and refreshes the PSP without GDB expressions', async () => {
+        target.thread.state = 2;
+        delete target.symbols['($xpsr & 0x1ff)'];
+        delete target.symbols.$psp;
+        target.scopes.push({ name: 'CPU', presentationHint: 'registers', variablesReference: 900, expensive: true });
+        target.registerGroups.set(900, [{ name: 'Core', value: '', variablesReference: 901 }]);
+        const psp = { name: 'PSP', value: '0x2068 <stack>', variablesReference: 0 };
+        target.registerGroups.set(901, [
+            { name: 'xPSR', value: '0x61000000', variablesReference: 902 },
+            psp,
+        ]);
+        let html = await target.render();
+        assert.match(html, /0x00002068</);
+        assert.match(html, /18 % \(24 \/ 128\)/);
+        assert.doesNotMatch(html, /\(saved\)/);
+
+        psp.value = '8272'; // 0x2050 at the next halt.
+        target.rejectHexFormat = true;
+        html = await target.render();
+        assert.match(html, /37 % \(48 \/ 128\)/);
+        assert.deepStrictEqual(target.registerExpressions, []);
+    });
+
+    test('uses the adapter evaluateName and selects the non-secure PSP for TrustZone', async () => {
+        target.thread.state = 2;
+        target.symbols.TZ_InitContextSystem_S = 1;
+        target.scopes.push({ name: 'Core Registers', variablesReference: 900, expensive: true });
+        target.registerGroups.set(900, [
+            { name: 'XPSR', value: '[ EXC=0 T ]', variablesReference: 0, evaluateName: 'CPU.status' },
+            { name: 'PSP', value: '0x2010', variablesReference: 0 },
+            { name: 'PSP_NS', value: '0x2068', variablesReference: 0 },
+        ]);
+        target.symbols['CPU.status'] = '0x01000010';
+        assert.match(await target.render(), /18 % \(24 \/ 128\)/);
+        target.symbols['CPU.status'] = '0x0100000b';
+        target.rejectHexFormat = true;
+        assert.doesNotMatch(await target.render(), /18 % \(24 \/ 128\)/);
+        assert.deepStrictEqual(target.registerExpressions, []);
+    });
+
+    test('labels the saved SP when neither the scope nor expressions supply a numeric PSP', async () => {
+        target.thread.state = 2;
+        delete target.symbols.$psp;
+        target.scopes.push({ name: 'Registers', variablesReference: 900, expensive: true });
+        const psp = { name: 'PSP', value: '0x2068oops', variablesReference: 0 };
+        target.registerGroups.set(900, [
+            { name: 'xPSR', value: '0x01000000', variablesReference: 0 },
+            psp,
+        ]);
+        for (const bad of ['0x2068oops', '0x100000001', '[ SPSEL ]']) {
+            psp.value = bad;
+            const html = await target.render();
+            assert.match(html, /0x00002040 \(saved\)/);
+            assert.match(html, /50 % \(64 \/ 128\)/);
+        }
+        assert.deepStrictEqual(new Set(target.registerExpressions), new Set(['$psp']));
     });
 
     test('keeps separate TCBs that share an entry point and skips an invalid TCB before scanning', async () => {

@@ -163,7 +163,7 @@ RTOSRTX5Items[DisplayFields[DisplayFields.StackDetails]] = {
 
 const DisplayFieldNames: string[] = Object.keys(RTOSRTX5Items);
 
-type RTX5StackInfo = RTOSCommon.RTOSStackInfo & { stackOverrun?: boolean };
+type RTX5StackInfo = RTOSCommon.RTOSStackInfo & { stackOverrun?: boolean; usingSavedSP?: boolean };
 
 export class RTOSRTX5 extends RTOSCommon.RTOSBase {
     // We keep a bunch of variable references (essentially pointers) that we can use to query for values
@@ -544,7 +544,8 @@ export class RTOSRTX5 extends RTOSCommon.RTOSBase {
             }
 
             const address = (value?: number) => value ? RTOSCommon.hexFormat(value) : 'unknown';
-            mySetter(DisplayFields.StackDetails, address(stackInfo.stackTop), {
+            const spText = address(stackInfo.stackTop) + (stackInfo.usingSavedSP ? ' (saved)' : '');
+            mySetter(DisplayFields.StackDetails, spText, {
                 Top: [address(stackInfo.stackEnd)],
                 Limit: [address(stackInfo.stackStart)],
                 Size: [stackInfo.stackSize === undefined ? 'unknown' : `${stackInfo.stackSize} B`],
@@ -567,29 +568,31 @@ export class RTOSRTX5 extends RTOSCommon.RTOSBase {
     protected async getStackInfo(tcbChild: DebugProtocol.Variable[], waterMark: number, magicWord: number, frameId: number): Promise<RTX5StackInfo> {
         const stackSize = fieldNumber(tcbChild, 'stack_size');
         const stackMemAddr = fieldNumber(tcbChild, 'stack_mem');
-        const threadRunning = fieldNumber(tcbChild, 'state') === 2;
-        let currStackPointer = fieldNumber(tcbChild, 'sp');
-        let currentValid = true;
-
-        if(threadRunning) {
-            // If thread is running, then we use the current stack pointer
-            const register = async (name: string) =>
-                parseInt(await this.getExprVal(name, frameId).catch(() => undefined) ?? '');
-            const xpsr = await register('$xpsr');
-            const ipsr = xpsr & 0x01FF;
-            currentValid = Number.isFinite(xpsr) && (ipsr === 0 || ipsr >= 16);
-            if (currentValid) {
-                const psp = await register(this.tzInitContextSystem_S ? '$psp_ns' : '$psp');
-                if (psp > 0) {
-                    currStackPointer = psp;
-                }
-            }
-        }
-
         const stackEnd = stackMemAddr + stackSize;
         if (!(stackMemAddr > 0 && stackSize > 0 && stackEnd <= 0xFFFFFFFF)) {
             return { stackStart: 0 };
         }
+        const threadRunning = fieldNumber(tcbChild, 'state') === 2;
+        let currStackPointer = fieldNumber(tcbChild, 'sp');
+        let spSource: 'saved' | 'live' | 'unavailable' = 'saved';
+
+        if (threadRunning) {
+            const pspName = this.tzInitContextSystem_S ? 'psp_ns' : 'psp';
+            const registers = await this.readUint32Registers(frameId, ['xpsr', pspName]);
+            const xpsr = registers.get('xpsr');
+            // Some GDB adapters expose only flag text. The masked expression returns an integer.
+            const ipsr = xpsr === undefined ? await this.evaluateUint32(frameId, '($xpsr & 0x1ff)') : xpsr & 0x1ff;
+            if (ipsr === 0 || (ipsr !== undefined && ipsr >= 16)) {
+                const psp = registers.get(pspName) ?? await this.evaluateUint32(frameId, `$${pspName}`);
+                if (psp !== undefined && psp > 0 && psp <= stackEnd) {
+                    currStackPointer = psp;
+                    spSource = 'live';
+                }
+            } else if (ipsr !== undefined) {
+                spSource = 'unavailable'; // System exception. Keep the saved SP for the peak calculation only.
+            }
+        }
+
         if (!(currStackPointer > 0 && currStackPointer <= stackEnd)) {
             return { stackStart: stackMemAddr, stackEnd, stackSize };
         }
@@ -624,9 +627,11 @@ export class RTOSRTX5 extends RTOSCommon.RTOSBase {
             }
         }
 
-        return  {
+        const currentValid = spSource !== 'unavailable';
+        return {
             stackStart: stackMemAddr, // address of stack buffer, lower address
             stackTop: currentValid ? currStackPointer : undefined, // current SP of thread
+            usingSavedSP: threadRunning && spSource === 'saved',
             stackEnd: stackEnd, // highest address, start+size
             stackSize: stackSize, // size of stack buffer
             stackUsed: currentValid ? stackCurrentUsed : undefined, // current used stack size
