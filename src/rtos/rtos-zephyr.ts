@@ -65,7 +65,6 @@ export class RTOSZEPHYR extends RTOSCommon.RTOSBase {
     private kernel: RTOSCommon.RTOSVarHelperMaybe;
 
     private current: RTOSCommon.RTOSVarHelperMaybe;
-    private currentVal: number = Number.MAX_SAFE_INTEGER;
 
     private threads: RTOSCommon.RTOSVarHelperMaybe;
 
@@ -164,10 +163,10 @@ export class RTOSZEPHYR extends RTOSCommon.RTOSBase {
                         if (this.threads) {
                             const threadListStart = await this.threads?.getValue(frameId);
                             if (threadListStart && 0 !== parseInt(threadListStart)) {
-                                const tmpCurrentVal = await this.current?.getValue(frameId);
-                                this.currentVal = tmpCurrentVal ? parseInt(tmpCurrentVal) : Number.MAX_SAFE_INTEGER;
-
-                                await this.getThreadInfo(this.threads, frameId);
+                                const current = await this.current?.getValue(frameId);
+                                const idle = await this.getExprVal('_kernel.cpus[0].idle_thread', frameId)
+                                    .catch(() => undefined);
+                                await this.getThreadInfo(this.threads, frameId, parseInt(current ?? ''), parseInt(idle ?? ''));
                                 this.foundThreads.sort(
                                     (a, b) => parseInt(a.display['Address'].text) - parseInt(b.display['Address'].text)
                                 );
@@ -194,7 +193,12 @@ export class RTOSZEPHYR extends RTOSCommon.RTOSBase {
         });
     }
 
-    private getThreadInfo(tcbListEntry: RTOSCommon.RTOSVarHelperMaybe, frameId: number): Promise<void> {
+    private getThreadInfo(
+        tcbListEntry: RTOSCommon.RTOSVarHelperMaybe,
+        frameId: number,
+        currentAddress: number,
+        idleAddress: number
+    ): Promise<void> {
         return new Promise<void>((resolve, reject) => {
             if (!tcbListEntry || !tcbListEntry.varReference) {
                 resolve();
@@ -221,11 +225,12 @@ export class RTOSZEPHYR extends RTOSCommon.RTOSBase {
                                 thName = matchName ? matchName[1] : tmpThName;
                             }
 
-                            const threadRunning = thAddress === this.currentVal;
+                            const threadRunning = thAddress === currentAddress;
+                            const threadIdle = thAddress === idleAddress;
 
                             const curTaskObjBase = await this.getVarChildrenObj(curTaskObj.base.ref, 'curTaskObjBase');
 
-                            const thStateObject = await this.analyzeTaskState(curTaskObjBase, threadRunning);
+                            const thStateObject = await this.analyzeTaskState(curTaskObjBase, threadRunning, threadIdle);
                             const thState = thStateObject.describe();
 
                             const stackInfo = await this.getStackInfo(curTaskObj);
@@ -240,7 +245,7 @@ export class RTOSZEPHYR extends RTOSCommon.RTOSBase {
                             mySetter(DisplayFields.Status, thState, thStateObject.fullData());
                             mySetter(
                                 DisplayFields.Priority,
-                                (curTaskObjBase && curTaskObjBase.prio) ? parseInt(curTaskObjBase.prio.val).toString() : '???'
+                                threadIdle ? '' : await this.getThreadPriority(thAddress, curTaskObjBase?.prio?.val, frameId)
                             );
 
                             if (stackInfo.stackUsed !== undefined && stackInfo.stackSize !== undefined) {
@@ -293,6 +298,18 @@ export class RTOSZEPHYR extends RTOSCommon.RTOSBase {
         });
     }
 
+    private async getThreadPriority(address: number, value: string | undefined, frameId: number): Promise<string> {
+        let priority = parseInt(value ?? '');
+        if (Number.isNaN(priority)) {
+            // Some adapters expose the anonymous union and struct around prio as separate DAP children.
+            const expr = `(int)((struct k_thread *)0x${address.toString(16)})->base.prio`;
+            const result = await this.getExprVal(expr, frameId).catch(() => undefined);
+            priority = parseInt(result ?? '');
+        }
+        // Zephyr stores prio as int8_t, which a debugger can also display in hex.
+        return Number.isNaN(priority) ? '???' : ((priority << 24) >> 24).toString();
+    }
+
     protected async getEventInfo(
         address: number,
         eventObject: RTOSCommon.RTOSStrToValueMap,
@@ -322,9 +339,14 @@ export class RTOSZEPHYR extends RTOSCommon.RTOSBase {
         return timeoutValue;
     }
 
-    protected async analyzeTaskState(curTaskObjBase: RTOSCommon.RTOSStrToValueMap | null, isCurrent: boolean): Promise<TaskState> {
-        if (curTaskObjBase === null) {
-            return new TaskStateInvalid();
+    protected async analyzeTaskState(
+        curTaskObjBase: RTOSCommon.RTOSStrToValueMap | null, isCurrent: boolean, isIdle: boolean
+    ): Promise<TaskState> {
+        if (isCurrent || isIdle) {
+            return new SimpleTaskState(isCurrent ? 'RUNNING' : 'READY');
+        }
+        if (!curTaskObjBase?.thread_state) {
+            return new SimpleTaskState('???');
         } else {
             const state = parseInt(curTaskObjBase.thread_state.val);
             const timeoutValue = await this.getTaskTimeout(curTaskObjBase);
@@ -357,8 +379,8 @@ export class RTOSZEPHYR extends RTOSCommon.RTOSBase {
                 case OsTaskState.SUSPENDED:
                     return new TaskSuspended(timeoutValue);
                 default: {
-                    /* TODO: handle 'idle' threads special case */
-                    return new GenericTaskState(state, isCurrent);
+                    const prefix = state & OsTaskState.DUMMY ? 'DUMMY | ' : '';
+                    return new SimpleTaskState(prefix + (OsTaskState[state & ~OsTaskState.DUMMY] ?? '???'));
                 }
             }
         }
@@ -518,24 +540,9 @@ abstract class TaskState {
     public abstract fullData(): any;
 }
 
-class GenericTaskState extends TaskState {
-    private description: string;
-
-    constructor(state: OsTaskState, isCurrent: boolean) {
+class SimpleTaskState extends TaskState {
+    constructor(private readonly description: string) {
         super();
-
-        let prefix = '';
-        if (state & OsTaskState.DUMMY) {
-            prefix = 'DUMMY | ';
-            state &= ~OsTaskState.DUMMY;
-        }
-
-        if (isCurrent) {
-                this.description = prefix + 'RUNNING';
-        } else {
-                this.description = prefix + (OsTaskState[state] ?? '???');
-        }
-
     }
 
     public describe(): string {
@@ -561,16 +568,6 @@ class TaskSuspended extends TaskState {
             suspendDescription += ` for: ${this.timeout.toString()} ms`;
         }
         return suspendDescription;
-    }
-
-    public fullData(): any {
-        return null;
-    }
-}
-
-class TaskStateInvalid extends TaskState {
-    public describe(): string {
-        return '???';
     }
 
     public fullData(): any {

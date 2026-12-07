@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Zephyr: Show thread priorities with nested anonymous unions and report idle as ready or running, with no priority.
 - **New:** Support for Ada tasks of GNAT bareboard runtimes (light-tasking and embedded profiles)
 
 ## 0.0.17 - Oct 20, 2026
