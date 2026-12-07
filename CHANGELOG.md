@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **New:** Support for Ada tasks of GNAT bareboard runtimes (light-tasking and embedded profiles)
+- RTX5 detects application-supplied thread control blocks, measures peak stack usage byte by byte, and flags overruns.
 
 ## 0.0.17 - Oct 20, 2026
 

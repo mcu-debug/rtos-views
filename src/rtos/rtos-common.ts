@@ -74,6 +74,16 @@ export class ShouldRetry extends Error {
 
 export type Architecture = null | 'armv6m' | 'armv7m' | 'armv8m' | 'armv7r'; // or ARMv8-R in 32-bit mode
 
+function parseUint32(value?: string): number | undefined {
+    // A debugger may append a symbol to a pointer, e.g. "0x20001000 <stack>".
+    const literal = /^(0x[0-9a-f]+|[0-9]+)(?:\s+<[^\r\n]+>)?$/i.exec(value?.trim() ?? '');
+    if (!literal) {
+        return undefined;
+    }
+    const number = Number(literal[1]);
+    return number <= 0xffffffff ? number : undefined;
+}
+
 export abstract class RTOSBase {
     public static disableStackPeaks = false;
     public progStatus: 'started' | 'stopped' | 'running' | 'exited';
@@ -178,11 +188,12 @@ export abstract class RTOSBase {
         }
     }
 
-    protected async evalForVarValue(useFrameId: number, expr: string): Promise<string | undefined> {
+    protected async evalForVarValue(useFrameId: number, expr: string, format?: DebugProtocol.ValueFormat): Promise<string | undefined> {
         const arg: DebugProtocol.EvaluateArguments = {
             frameId: useFrameId,
             expression: expr,
             context: 'hover',
+            format,
         };
         // eslint-disable-next-line no-useless-catch
         try {
@@ -217,6 +228,29 @@ export abstract class RTOSBase {
             } catch (e) {}
         }
         return undefined;
+    }
+
+    protected async evaluateUint32(frameId: number, expression: string): Promise<number | undefined> {
+        const value = await this.evalForVarValue(frameId, expression, { hex: true })
+            .catch(() => this.evalForVarValue(frameId, expression))
+            .catch(() => undefined);
+        return parseUint32(value);
+    }
+
+    protected async readUint32Registers(frameId: number, names: string[]): Promise<Map<string, number>> {
+        const wanted = new Set(names.map(name => name.toLowerCase()));
+        const values = new Map<string, number>();
+        const registers = await this.getRegisters(frameId, wanted).catch(() => undefined);
+        for (const [name, register] of registers ?? []) {
+            let value = parseUint32(register.value);
+            if (value === undefined && register.evaluateName) {
+                value = await this.evaluateUint32(frameId, register.evaluateName);
+            }
+            if (value !== undefined) {
+                values.set(name, value);
+            }
+        }
+        return values;
     }
 
     protected async detectArchitectureIfEmpty(
@@ -276,7 +310,7 @@ export abstract class RTOSBase {
                 throw new Error('Failed to get register names');
             }
             const registers = await this.getRegisters(useFrameId);
-            return Object.keys(registers);
+            return [...registers.keys()];
         } catch (e) {
             if (this.progStatus !== 'stopped') {
                 throw new ShouldRetry('register scopes');
@@ -286,16 +320,28 @@ export abstract class RTOSBase {
         }
     }
 
-    // Actually walks the contents of any variable scopes with "[Rr]egisters" in
-    // their names. Such scopes aren't guaranteed by the DAP standard to exist,
-    // but most DAP servers that provide access to registers seem to provide at
-    // least one scope with a matching name.
-    private async getRegisters(frameId: number): Promise<RTOSStrToValueMap> {
+    private async getRegisters(frameId: number, wanted?: Set<string>): Promise<Map<string, DebugProtocol.Variable>> {
         const scopes = await this.getScopes(frameId);
-        const registers: RTOSStrToValueMap = {};
-        for (const scope of scopes) {
-            if (scope.name.toLowerCase().match('registers')) {
-                await this.collectChildren(registers, scope.variablesReference, 'Registers');
+        const groups = new Set(scopes
+            .filter(scope => scope.presentationHint === 'registers' || (!scope.presentationHint && /registers/i.test(scope.name)))
+            .map(scope => scope.variablesReference));
+        const registers = new Map<string, DebugProtocol.Variable>();
+        // Nested groups can share children. Visit each reference once per snapshot.
+        for (const ref of groups) {
+            const variables = wanted
+                ? await this.getVarChildren(ref, 'Registers', { hex: true })
+                    .catch(() => this.getVarChildren(ref, 'Registers')).catch(() => [])
+                : await this.getVarChildren(ref, 'Registers');
+            for (const variable of variables) {
+                const name = variable.name.toLowerCase();
+                if (wanted ? wanted.has(name) : !variable.variablesReference) {
+                    registers.set(name, variable);
+                } else if (variable.variablesReference) {
+                    groups.add(variable.variablesReference);
+                }
+            }
+            if (wanted && registers.size === wanted.size) {
+                break;
             }
         }
         return registers;
@@ -314,28 +360,14 @@ export abstract class RTOSBase {
         return result.scopes;
     }
 
-    private async collectChildren(collection: RTOSStrToValueMap, varRef: number, dbg: string) {
-        const children = await this.getVarChildrenObj(varRef, dbg);
-        if (!children) {
-            return;
-        }
-        for (const childName of Object.keys(children)) {
-            const child = children[childName];
-            if (child.ref) {
-                await this.collectChildren(collection, child.ref, dbg);
-            } else {
-                collection[childName] = child;
-            }
-        }
-    }
-
-    protected getVarChildren(varRef: number, dbg: string): Promise<DebugProtocol.Variable[]> {
+    protected getVarChildren(varRef: number, dbg: string, format?: DebugProtocol.ValueFormat): Promise<DebugProtocol.Variable[]> {
         return new Promise<DebugProtocol.Variable[]>((resolve, reject) => {
             if (this.progStatus !== 'stopped') {
                 return reject(new Error(`busy, failed to evaluate ${dbg}`));
             } else {
                 const arg: DebugProtocol.VariablesArguments = {
                     variablesReference: varRef,
+                    format,
                 };
                 this.customRequest('variables', arg).then(
                     (result: any) => {
