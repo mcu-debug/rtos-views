@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Zephyr: Show thread priorities with nested anonymous unions and report idle as ready or running, with no priority.
+- Read Zephyr thread priorities as signed values even when the debug adapter nests `base.prio` in an anonymous union. Identify the idle thread by its kernel pointer. [CMSIS Debugger issue #683](https://github.com/Open-CMSIS-Pack/vscode-cmsis-debugger/issues/683)
 - **New:** Support for Ada tasks of GNAT bareboard runtimes (light-tasking and embedded profiles)
 
 ## 0.0.17 - Oct 20, 2026
