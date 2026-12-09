@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Read Zephyr thread priorities as signed values even when the debug adapter nests `base.prio` in an anonymous union. Identify the idle thread by its kernel pointer.
 - **New:** Support for Ada tasks of GNAT bareboard runtimes (light-tasking and embedded profiles)
 
 ## 0.0.17 - Oct 20, 2026
