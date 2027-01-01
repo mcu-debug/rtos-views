@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Read Zephyr thread priorities as signed values even when the debug adapter nests `base.prio` in an anonymous union. Identify the idle thread by its kernel pointer.
 - **New:** Support for Ada tasks of GNAT bareboard runtimes (light-tasking and embedded profiles)
 - RTX5 detects application-supplied thread control blocks, measures peak stack usage byte by byte, and flags overruns.
 
