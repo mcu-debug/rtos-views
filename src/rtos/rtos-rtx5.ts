@@ -10,40 +10,15 @@ import * as vscode from 'vscode';
 import { DebugProtocol } from '@vscode/debugprotocol';
 import * as RTOSCommon from './rtos-common';
 
-// RTX5 SCVD objects
+function fieldNumber(fields: DebugProtocol.Variable[] | undefined, name: string): number {
+    return parseInt(fields?.find(field => field.name === name)?.value ?? '');
+}
 
-// CB Sections: objects with custom control blocks, linker option os_cb_sections
-const SCVD_cbSectionsObjects = [
-    { name: 'TCB', type: 'osRtxThread_t', size: 80 },
-    { name: 'CCB', type: 'osRtxTimer_t', size: 32 },
-    { name: 'ECB', type: 'osRtxEventFlags_t', size: 16 },
-    { name: 'MCB', type: 'osRtxMutex_t', size: 28 },
-    { name: 'SCB', type: 'osRtxMemoryPool_t', size: 16 },
-    { name: 'PCB', type: 'osRtxSemaphore_t', size: 36 },
-    { name: 'QCB', type: 'osRtxMessageQueue_t', size: 52 }
-];
+function isWordAddress(address: number): boolean {
+    return address > 0 && address <= 0xFFFFFFFF && address % 4 === 0;
+}
 
-/*const SCVD_mpiSectionsObjects = [
-    { name: 'stack', type: 'osRtxMpInfo_t' },
-    { name: 'thread', type: 'osRtxMpInfo_t' },
-    { name: 'timer', type: 'osRtxMpInfo_t' },
-    { name: 'event_flags', type: 'osRtxMpInfo_t' },
-    { name: 'mutex', type: 'osRtxMpInfo_t' },
-    { name: 'semaphore', type: 'osRtxMpInfo_t' },
-    { name: 'memory_pool', type: 'osRtxMpInfo_t' },
-    { name: 'message_queue', type: 'osRtxMpInfo_t' }
-];*/
-
-const Rtx5MemSectionType = new Map<number, { name: string, type: string }>([
-    [0x00, { name: 'UNKNOWN', type: 'uint8_t' }],   // Unknown Block
-    [0xF1, { name: 'TCB', type: 'osRtxThread_t' }],   // Thread Control Block
-    [0xF2, { name: 'CCB', type: 'osRtxTimer_t' }],   // Timer Control Block
-    [0xF3, { name: 'ECB', type: 'osRtxEventFlags_t' }],   // EventFlags Control Block
-    [0xF5, { name: 'MCB', type: 'osRtxMutex_t' }],   // Mutex Control Block
-    [0xF6, { name: 'SCB', type: 'osRtxSemaphore_t' }],   // Semaphore Control Block
-    [0xF7, { name: 'PCB', type: 'osRtxMemoryPool_t' }],   // MemoryPool Control Block
-    [0xFA, { name: 'QCB', type: 'osRtxMessageQueue_t' }],   // MessageQueue Control Block
-]);
+type ReadThread = (address: number) => Promise<DebugProtocol.Variable[]>;
 
 const KernelState = new Map<number, { name: string; info: string }>([
     [0, { name: 'osKernelInactive', info: 'Inactive' }],
@@ -127,27 +102,6 @@ const ThreadPriorityMap = new Map<number, { name: string, info: string }>([
     [-1, { name: 'osPriorityError', info: 'Invalid or error priority' }],
 ]);
 
-enum MemBlockType {
-    cbSections = 'cbSections',
-    memSection = 'osRtxInfo',
-    mpiSection = 'mpiSection',
-    idleThread = 'idleThread',
-    timerThread = 'timerThread',
-}
-
-/*const MemBlockTypeMap = new Map<MemBlockType, string>([
-    [MemBlockType.cbSections, 'os_cb_sections'],
-    [MemBlockType.memSection, 'osRtxInfo.mem'],
-    [MemBlockType.mpiSection, 'osRtxInfo.mpi'],
-    [MemBlockType.idleThread, 'osRtxInfo.thread.idle'],
-    [MemBlockType.timerThread, 'osRtxInfo.timer.thread'],
-]);*/
-
-type TCBObject = {
-    memBlock: MemBlockType;
-    children: DebugProtocol.Variable[][];
-};
-
 // We will have two rows of headers for RTX5 and the table below describes
 // the columns headers for the two rows and the width of each column as a fraction
 // of the overall space.
@@ -159,7 +113,7 @@ enum DisplayFields {
     Priority,
     StackPercent,
     StackPeak,
-    //StackTopEnd,
+    StackDetails,
 }
 
 const RTOSRTX5Items: { [key: string]: RTOSCommon.DisplayColumnItem } = {};
@@ -200,20 +154,16 @@ RTOSRTX5Items[DisplayFields[DisplayFields.StackPeak]] = {
     headerRow2: '% (Peak Bytes)',
     colType: RTOSCommon.ColTypeEnum.colTypePercentage,
 };
-/*RTOSRTX5Items[DisplayFields[DisplayFields.StackTopEnd]] = { 
-    width: 1, 
-    headerRow1: '', 
-    headerRow2: 'Address' 
-};*/
+RTOSRTX5Items[DisplayFields[DisplayFields.StackDetails]] = {
+    width: 1,
+    headerRow1: 'Stack',
+    headerRow2: 'Current SP',
+    colType: RTOSCommon.ColTypeEnum.colTypeCollapse,
+};
 
 const DisplayFieldNames: string[] = Object.keys(RTOSRTX5Items);
 
-type CbSection = {
-    name: string;
-    start: number;
-    size: number;
-    type: string;
-};
+type RTX5StackInfo = RTOSCommon.RTOSStackInfo & { stackOverrun?: boolean; usingSavedSP?: boolean };
 
 export class RTOSRTX5 extends RTOSCommon.RTOSBase {
     // We keep a bunch of variable references (essentially pointers) that we can use to query for values
@@ -231,9 +181,6 @@ export class RTOSRTX5 extends RTOSCommon.RTOSBase {
     private os_timer: RTOSCommon.RTOSVarHelperMaybe;
     private tzInitContextSystem_S: RTOSCommon.RTOSVarHelperMaybe;
 
-    private tcbObjects: TCBObject[] = [];
-    private threadAddress: number[] = [];
-
     private os_Config = {
         stack_check:  false,
         stack_wmark:  false,
@@ -250,8 +197,6 @@ export class RTOSRTX5 extends RTOSCommon.RTOSBase {
     private finalThreads: RTOSCommon.RTOSThreadInfo[] = [];
     private timeInfo = '';
     private helpHtml: string | undefined;
-    private idleThread: DebugProtocol.Variable[] | undefined;
-    private timerThread: DebugProtocol.Variable[] | undefined;
 
     constructor(public session: vscode.DebugSession) {
         super(session, 'RTX5');
@@ -308,7 +253,7 @@ export class RTOSRTX5 extends RTOSCommon.RTOSBase {
                 this.os_cb_sections = await this.getVarIfEmpty(
                     this.os_cb_sections,
                     useFrameId,
-                    'os_cb_sections'
+                    'os_cb_sections', true
                 );
                 this.os_mpi_sections = await this.getVarIfEmpty(
                     this.os_mpi_sections,
@@ -345,178 +290,122 @@ export class RTOSRTX5 extends RTOSCommon.RTOSBase {
         }
     }
 
-    private async readOsCbSections(frameId: number): Promise<void> {
-        const children = await this.os_cb_sections?.getVarChildren(frameId);
-        if (!children || children.length === 0) {
+    private async readOsCbSections(frameId: number, tcbSize: number, readThread: ReadThread): Promise<void> {
+        // The first two linker entries delimit the section of thread control blocks.
+        const sections = await this.os_cb_sections?.getVarChildren(frameId);
+        const start = parseInt(sections?.[0]?.value ?? '');
+        const end = parseInt(sections?.[1]?.value ?? '');
+        if (isWordAddress(start) && isWordAddress(end)) {
+            for (let address = start; address + tcbSize <= end; address += tcbSize) {
+                await readThread(address);
+            }
+        }
+    }
+
+    private async readMpiSection(frameId: number, tcbSize: number, readThread: ReadThread): Promise<void> {
+        const pools = await this.os_mpi_sections?.getVarChildren(frameId);
+        const pool = fieldNumber(pools, 'thread');
+        if (!isWordAddress(pool)) {
             return;
         }
 
-        const cb_SectionsArr = children.map(child => parseInt(child.value));
-        const sections: CbSection[] = SCVD_cbSectionsObjects.map((obj, index) => {
-            return {
-                name: obj.name,
-                start: cb_SectionsArr[index * 2],
-                size: (cb_SectionsArr[index * 2 + 1] - cb_SectionsArr[index * 2]) / obj.size,
-                type: obj.type
-            };
-        });
-
-        const sectionsToEvaluate = sections
-            .filter((section) => (
-                section.name === 'TCB'
-                && section.start !== 0
-                && section.size > 0
-            ));
-
-        const sectionsEvaluated = await Promise.all(
-            sectionsToEvaluate.map(async (section) => {
-                const children = [];
-                for (let i = 0; i < Math.floor(section.size); i++) {
-                    const expr = `((${section.type} *)${RTOSCommon.hexFormat(section.start)})[${i}]`;
-                    const child = await this.getExprValChildren(expr, frameId);
-                    children.push(child);
-                }
-                return {
-                    name: section.name,
-                    children
-                };
-            })
-        );
-
-        const tcbSection = sectionsEvaluated.find((sec) => sec.name === 'TCB');
-        if (tcbSection && tcbSection.children.length > 0) {
-            this.tcbObjects.push({ memBlock: MemBlockType.cbSections, children: tcbSection.children });
+        const fields = await this.getExprValChildren(`*(osRtxMpInfo_t *)${RTOSCommon.hexFormat(pool)}`, frameId);
+        const base = fieldNumber(fields, 'block_base');
+        const limit = fieldNumber(fields, 'block_lim');
+        const stride = fieldNumber(fields, 'block_size');
+        const count = fieldNumber(fields, 'max_blocks');
+        if (!isWordAddress(base) || !isWordAddress(limit) || stride < tcbSize || stride % 4 !== 0 ||
+            base + count * stride !== limit) {
+            return;
         }
-
-        //console.log('RTX5: cb_sections evaluated:', sectionsEvaluated);
+        for (let address = base; address < limit; address += stride) {
+            await readThread(address);
+        }
     }
 
-    private async readIdleAndTimer(frameId: number): Promise<void> {
-        const idleChilds = await this.os_idle?.getVarChildren(frameId);
-        const timerChilds = await this.os_timer?.getVarChildren(frameId);
-        if (idleChilds && idleChilds.length >= 0) {
-            this.idleThread = idleChilds;
-            const childs = [idleChilds];
-            this.tcbObjects.push({ memBlock: MemBlockType.idleThread, children: childs });
+    private async readMemSection(frameId: number, tcbSize: number, readThread: ReadThread): Promise<void> {
+        const pools = await this.os_mem_sections?.getVarChildren(frameId);
+        const base = fieldNumber(pools, 'common');
+        if (!isWordAddress(base) || base % 8 !== 0) {
+            return;
         }
 
-        if (timerChilds && timerChilds.length >= 0) {
-            this.timerThread = timerChilds;
-            const childs = [timerChilds];
-            this.tcbObjects.push({ memBlock: MemBlockType.timerThread, children: childs });
+        // The pool starts with {size, used} and ends with an eight-byte sentinel.
+        const size = parseInt(await this.getExprVal(`*(uint32_t *)${RTOSCommon.hexFormat(base)}`, frameId) ?? '');
+        const headerSize = 8;
+        const sentinel = base + size - headerSize;
+        if (size < 3 * headerSize || size % 8 !== 0 || !isWordAddress(sentinel)) {
+            return;
         }
-        //console.log('RTX5: Idle and Timer threads evaluated:', idleChilds, timerChilds);
+        let block = base + headerSize;
+        while (block < sentinel) {
+            // Each block starts with {next, length | allocation type}, then its payload.
+            const fields = await this.getExprValChildren(`*(uint32_t (*)[3])(${RTOSCommon.hexFormat(block)})`, frameId);
+            const next = parseInt(fields[0]?.value ?? '');
+            if (!(next > block && next <= sentinel && next % 8 === 0)) {
+                break;
+            }
+            const info = parseInt(fields[1]?.value ?? '');
+            const type = info & 3;
+            const length = info - type;
+            const id = parseInt(fields[2]?.value ?? '') & 0xFF;
+            if (type === 1 && id === 0xF1 && length >= headerSize + tcbSize && length <= next - block) {
+                await readThread(block + headerSize);
+            }
+            block = next;
+        }
     }
 
-    private async readMpiSection(frameId: number): Promise<void> {
-        // block_base is where we start reading, control block size is the size to read and to increment the pointer,
-        // max_blocks is the number of control blocks that can fit into memory pool.
-        // Meaning that we can have gaps in memory, control blocks that belong to destroyed threads, hence check if they are valid
-        // TCB[i].cb_valid = (TCB[i].id == 0xF1) &amp;&amp; (TCB[i].state != 0) &amp;&amp; (TCB[i].sp != 0);
-
-        const os_mpi_sections = await this.os_mpi_sections?.getVarChildren(frameId);
-        const mpiThreadObj = os_mpi_sections?.find((section) => section.name === 'thread');
-        const blockAddr = parseInt(mpiThreadObj?.value ?? '0');
-        if(blockAddr && mpiThreadObj && mpiThreadObj.evaluateName) {
-            const mpiThreadSection = await this.getExprValChildren(mpiThreadObj.evaluateName, frameId);
-            const blockSize = parseInt(mpiThreadSection.find((section) => section.name === 'block_size')?.value ?? '0');
-            const maxBlocks = parseInt(mpiThreadSection.find((section) => section.name === 'max_blocks')?.value ?? '0');
-
-            for(let idx=0; idx < maxBlocks; idx++) {
-                const expr = `(osRtxThread_t*)(${mpiThreadObj.evaluateName}.block_base + (${idx * blockSize}))`;
-                const tcbObj = await this.getExprValChildren(expr, frameId);
-
-                if (tcbObj && tcbObj.length > 0) {
-                    const tcb = tcbObj[0];
-                    if (tcb.value !== '0x0') {
-                        this.tcbObjects.push({ memBlock: MemBlockType.mpiSection, children: [tcbObj] });
-                    }
+    private async readSchedulerThreads(frameId: number, readThread: ReadThread): Promise<void> {
+        // Application-supplied TCBs can live outside the RTX pools and linker section.
+        const lists = [
+            { head: 'run.curr' },
+            { head: 'ready.thread_list', next: 'thread_next' },
+            { head: 'delay_list', next: 'delay_next' },
+            { head: 'wait_list', next: 'delay_next' },
+        ];
+        for (const { head, next } of lists) {
+            const pointer = await this.getExprVal(`osRtxInfo.thread.${head}`, frameId).catch(() => undefined);
+            let address = parseInt(pointer ?? '');
+            const visited = new Set<number>();
+            // Match RTX5.scvd's traversal limit and stop early on cyclic lists.
+            while (isWordAddress(address) && visited.size < 1024 && !visited.has(address)) {
+                visited.add(address);
+                const fields = await readThread(address).catch(() => undefined);
+                if (!next || fieldNumber(fields, 'id') !== 0xF1) {
+                    break;
                 }
+                address = fieldNumber(fields, next);
             }
         }
-        //console.log('RTX5: MPI section evaluated:', os_mpi_sections);
-    }
-
-    private async readMemSection(frameId: number): Promise<void> {
-        const os_mem_sections = await this.os_mem_sections?.getVarChildren(frameId);
-        const os_mem_common = os_mem_sections?.find((section) => section.name === 'common');
-        const osMemCommonObjectsGeneric = [];
-        if (os_mem_common) {
-            /* read full mem_head_t + *next pointer from first block
-            //  Memory Pool Header structure
-            typedef struct {
-                uint32_t size;                // Memory Pool size
-                uint32_t used;                // Used Memory
-            } mem_head_t; */
-            const currAddrStr = os_mem_common.value;    // start of first block
-            let currAddr = currAddrStr ? parseInt(currAddrStr) + (2 * 4) : 0;  // skip mem_head_t
-
-            while(currAddr !== 0) {     // follow *next pointer until 0
-                /* Read 3 consecutive uint32_t values as an array:
-                //  Memory Block Header structure
-                typedef struct mem_block_s {
-                    struct mem_block_s *next;     // Next Memory Block in list
-                    uint32_t            info;     // Block Info or max used Memory (in last block)
-                    uint8_t             id;       // Block ID (hidden)
-                } mem_block_t; */
-                const currBlockExpr = `*(uint32_t (*)[3])(${RTOSCommon.hexFormat(currAddr)})`;  // read 3 consecutive uint32_t values (mem_block_t + (uint8_t)id)
-                const currBlockObj = await this.getExprValChildren(currBlockExpr, frameId);
-
-                const nextAddr = parseInt(currBlockObj[0]?.value ?? '0');
-                const info = parseInt(currBlockObj[1]?.value ?? '0');
-                const size = info;
-
-                const id = parseInt(currBlockObj[2]?.value ?? '0') & 0xff;
-                const entry = Rtx5MemSectionType.get(id) ?? Rtx5MemSectionType.get(0);
-                const typeName = entry?.name ?? RTOSCommon.hexFormat(id);
-                const typeCast = entry?.type;
-
-                osMemCommonObjectsGeneric.push({
-                    addr: RTOSCommon.hexFormat(currAddr +(2*4)), // +2*4 to skip mem_block_t
-                    size,
-                    type: typeName,
-                    typeCast,
-                    id
-                });
-                currAddr = nextAddr;
-            }
-        }
-
-        const osMemCommonObjects = await Promise.all(osMemCommonObjectsGeneric
-            .filter(obj => obj.type !== 'UNKNOWN')
-            .map(async (obj) => {
-                const memObjExpr = obj.id > 0
-                    ? `(${obj.typeCast} *)${obj.addr}`
-                    : `*(${obj.typeCast} (*)[${obj.size}])${obj.addr}`;
-                const memObj = await this.getExprValChildren(memObjExpr, frameId);
-
-                return {
-                    type: obj.type,
-                    start: obj.addr,
-                    id: obj.id,
-                    obj: memObj
-                };
-            })
-        );
-
-        const childs = osMemCommonObjects
-            .filter(obj => obj.type === 'TCB')
-            .map((obj) => obj.obj);
-        if(childs.length > 0) {
-            this.tcbObjects.push({ memBlock: MemBlockType.memSection, children: childs });
-        }
-        //console.log('RTX5: Memory section evaluated:', osMemCommonObjects);
     }
 
     private async gatherThreadInfo(frameId: number): Promise<void> {
-        await Promise.all(this.tcbObjects.map(async (tcb) => {
-            await Promise.all(tcb.children
-                .map(async (tcbChild) => {
-                    await this.getThreadInfo(tcbChild, frameId, tcb.memBlock);
-            }));
-        }));
+        const threads = new Map<number, DebugProtocol.Variable[]>();
+        const readThread = async (address: number) => {
+            let fields = threads.get(address);
+            if (!fields) {
+                fields = await this.getExprValChildren(`*(osRtxThread_t *)${RTOSCommon.hexFormat(address)}`, frameId);
+                threads.set(address, fields);
+            }
+            return fields;
+        };
+        const size = await this.getExprVal('sizeof(osRtxThread_t)', frameId).catch(() => undefined);
+        const tcbSize = parseInt(size ?? '');
+        if (tcbSize > 0 && tcbSize % 4 === 0) {
+            await this.readOsCbSections(frameId, tcbSize, readThread);
+            await this.readMpiSection(frameId, tcbSize, readThread);
+            await this.readMemSection(frameId, tcbSize, readThread);
+        }
+        for (const pointer of [this.os_idle, this.os_timer]) {
+            const address = parseInt(await pointer?.getValue(frameId) ?? '');
+            if (isWordAddress(address)) {
+                await readThread(address);
+            }
+        }
 
-        return;
+        await this.readSchedulerThreads(frameId, readThread);
+        await Promise.all(Array.from(threads, ([address, fields]) => this.getThreadInfo(fields, frameId, address)));
     }
 
     public async getOsRtxConfig(frameId: number): Promise<void> {
@@ -538,9 +427,16 @@ export class RTOSRTX5 extends RTOSCommon.RTOSBase {
         }
     }
 
+    private refreshQueue = Promise.resolve();
+
     public refresh(frameId: number): Promise<void> {
+        this.refreshQueue = this.refreshQueue.then(() => this.refreshThreads(frameId));
+        return this.refreshQueue;
+    }
+
+    private refreshThreads(frameId: number): Promise<void> {
         return new Promise<void>((resolve) => {
-            if (this.progStatus !== 'stopped') {
+            if (this.progStatus !== 'stopped' || !this.os_id) {
                 resolve();
                 return;
             }
@@ -550,71 +446,61 @@ export class RTOSRTX5 extends RTOSCommon.RTOSBase {
             this.timeInfo = new Date().toISOString();
             this.foundThreads = [];
 
-            this.os_id?.getValue(frameId).then(
+            this.os_id.getValue(frameId).then(
                 async (str) => {
-                    this.getOsRtxConfig(frameId);
-                    
+                    await this.getOsRtxConfig(frameId);
+
                     const os_id = str?.split(' "')[1]?.replace(/"$/, '') ?? '<OS not detected>';
                     const osVersionStr = await this.version?.getValue(frameId);
                     const osVersion = osVersionStr ? parseInt(osVersionStr) : 0;
                     const osKernelStateStr = await this.kernelState?.getValue(frameId);
-                    const osKernelState = osKernelStateStr ? parseInt(osKernelStateStr) : 0;
+                    const osKernelState = parseInt(osKernelStateStr ?? '');
                     const osKernelStateText = KernelState.get(osKernelState) ?? { name: 'UNKNOWN', info: 'Unknown state' };
                     console.log(`RTX5: os_id = ${os_id}, version = ${osVersion}, kernelState = ${osKernelStateText.name}`);
 
-                    if((Math.floor(osVersion / 10000000) === 5) && osKernelState >= 0 && osKernelState <= 5) {
-                        try {
-                            this.tcbObjects.length = 0; // reset tcbObjects
-                            await this.readOsCbSections(frameId);
-                            await this.readIdleAndTimer(frameId);
-                            await this.readMpiSection(frameId);
-                            await this.readMemSection(frameId);
-                            await this.gatherThreadInfo(frameId);
-
-                            // Remove duplicate Address entries
-                            const uniqueThreads = new Map<string, RTOSCommon.RTOSThreadInfo>();
-                            for (const thread of this.foundThreads) {
-                                const addr = thread.display['Address'].text;
-                                if (!uniqueThreads.has(addr)) {
-                                    uniqueThreads.set(addr, thread);
-                                }
-                            }
-                            this.finalThreads = Array.from(uniqueThreads.values())
-                                .sort((a, b) =>
-                                    parseInt(a.display['Address'].text) - parseInt(b.display['Address'].text)
-                                );
-                            this.stale = false;
-                            this.timeInfo += ' in ' + timer.deltaMs() + ' ms';
-                            resolve();
-                        } catch (e) {
-                            console.error(e);
-                        }
+                    if (this.progStatus !== 'stopped' || Math.floor(osVersion / 10000000) !== 5 || !KernelState.has(osKernelState)) {
+                        return;
+                    }
+                    if (osKernelState === 0 || osKernelState === 5) {
+                        this.finalThreads = [];
+                        this.stale = false;
+                        return;
+                    }
+                    await this.gatherThreadInfo(frameId);
+                    if (this.progStatus === 'stopped') {
+                        this.finalThreads = this.foundThreads.sort((a, b) =>
+                            parseInt(a.display['Address'].text) - parseInt(b.display['Address'].text)
+                        );
+                        this.stale = false;
+                        this.timeInfo += ' in ' + timer.deltaMs() + ' ms';
                     }
                 }
-            );
+            ).catch(err => console.error(err)).finally(resolve);
         });
     }
 
-    private getTimerOrIdle(tcbChild: DebugProtocol.Variable[]) {
-        const threadAddrStr = tcbChild.find(item => item.name === 'thread_addr')?.value;
-        if (threadAddrStr !== undefined) {
-            const threadAddr = parseInt(threadAddrStr);
-            const timerAddr = parseInt(this.timerThread?.find(item => item.name === 'thread_addr')?.value ?? '0') ?? 0;
-            const idleAddr = parseInt(this.idleThread?.find(item => item.name === 'thread_addr')?.value ?? '0') ?? 0;
-
-            if (threadAddr === timerAddr) {
-                return '&lt;OS Timer&gt;';
-            } else if (threadAddr === idleAddr) {
-                return '&lt;OS Idle&gt;';
-            }
+    private getTimerOrIdle(address: number) {
+        if (address === parseInt(this.os_timer?.value ?? '')) {
+            return '&lt;OS Timer&gt;';
+        }
+        if (address === parseInt(this.os_idle?.value ?? '')) {
+            return '&lt;OS Idle&gt;';
         }
         return undefined;
     }
 
 
-    private async getThreadInfo(tcbChild: DebugProtocol.Variable[], frameId: number, _memBlock: MemBlockType): Promise<void> {
+    private async getThreadInfo(tcbChild: DebugProtocol.Variable[], frameId: number, tcbAddress: number): Promise<void> {
+        const stateValue = fieldNumber(tcbChild, 'state');
+        if (!(fieldNumber(tcbChild, 'id') === 0xF1 && stateValue > 0 && fieldNumber(tcbChild, 'sp') > 0)) {
+            return;
+        }
+        if (this.progStatus !== 'stopped') {
+            throw new Error('Busy');
+        }
         const stackWatermark = 0xCC;
         const stackMagicWord = 0xE25A2EA5;
+        const foundThreads = this.foundThreads; // Keep pending reads with the refresh that started them.
         const stackInfo = await this.getStackInfo(tcbChild, stackWatermark, stackMagicWord, frameId);
         const display: { [key: string]: RTOSCommon.DisplayRowItem } = {};
         const mySetter = (x: DisplayFields, text: string, value?: any) => {
@@ -622,204 +508,136 @@ export class RTOSRTX5 extends RTOSCommon.RTOSBase {
         };
 
         return new Promise<void>((resolve, reject) => {
-            if (!tcbChild || tcbChild.length === 0) {
-                resolve();
-                return;
-            }
-
             if (this.progStatus !== 'stopped') {
                 reject(new Error('Busy'));
                 return;
             }
 
-            // Validate TCB: all required fields must pass their checks, otherwise invalid
-            const tcbValid = tcbChild.reduce((valid, item) => {
-                if (!valid) {return false;}
-                switch (item.name) {
-                    case 'id': return parseInt(item.value) === 0xF1;
-                    case 'state': return parseInt(item.value) !== 0;
-                    case 'sp': return parseInt(item.value) !== 0;
-                    default: return valid;
-                }
-            }, true);
-
-            if (!tcbValid) {
-                resolve();
-                return;
-            }
-
-            let threadRunning = false;
-            tcbChild
-            .filter((item) =>   // filter out items that are not relevant for display, to not iterate through whole list each time
-                item.name === 'name'
-                || item.name === 'thread_addr'
-                || item.name === 'state'
-                || item.name === 'priority'
-            )
-            .forEach((item) => {
-                switch (item.name) {
-                    case 'name': {
-                        // Extract name from value, e.g. '0x8007c26 "OS Idle"'
-                        const match = item.value.match(/"([^"]*)"/);
-                        if (match && match[1]) {
-                            mySetter(DisplayFields.TaskName, match[1]);
-                        } else {
-                            const name = this.getTimerOrIdle(tcbChild);
-                            mySetter(DisplayFields.TaskName, name ?? '&lt;not set&gt;');
-                        }
-                    } break;
-                    case 'thread_addr': {
-                        const addr = parseInt(item.value ?? '0');
-                        mySetter(DisplayFields.Address, RTOSCommon.hexFormat(addr, 8, true));
-                    } break;
-                    case 'state': {
-                        const state = parseInt(item.value ?? '0');
-                        const threadState = ThreadState.get(state);
-                        const stateText = threadState ? threadState.name : 'UNKNOWN';
-                        threadRunning = threadState?.isRunning ?? false;
-                        mySetter(DisplayFields.Status, stateText);
-                    } break;
-                    case 'priority': {
-                        const prio = parseInt(item.value ?? '0');
-                        const prioText = ThreadPriorityMap.get(prio)?.name ?? `(${prio.toString()})`;
-                        mySetter(DisplayFields.Priority, prioText);
-                    } break;
-                }
-            });
+            mySetter(DisplayFields.Address, RTOSCommon.hexFormat(tcbAddress));
+            const name = tcbChild.find(item => item.name === 'name')?.value.match(/"([^"]+)"/)?.[1];
+            const state = ThreadState.get(stateValue);
+            const priority = fieldNumber(tcbChild, 'priority');
+            mySetter(DisplayFields.TaskName, name ? this.htmlEscape(name) : this.getTimerOrIdle(tcbAddress) ?? '&lt;not set&gt;');
+            mySetter(DisplayFields.Status, state?.name ?? 'UNKNOWN');
+            mySetter(DisplayFields.Priority, ThreadPriorityMap.get(priority)?.name ?? (Number.isFinite(priority) ? `(${priority})` : 'unknown'));
 
             // Stack usage
             if(stackInfo.stackUsed !== undefined && stackInfo.stackSize) {
-                const stackPercent = Math.round((stackInfo.stackUsed / stackInfo.stackSize) * 100);
+                const stackPercent = Math.trunc(100 * stackInfo.stackUsed / stackInfo.stackSize);
                 mySetter(
                     DisplayFields.StackPercent,
                     `${stackPercent} % (${stackInfo.stackUsed} / ${stackInfo.stackSize})`,
                     stackPercent
                 );
             } else {
-                mySetter(DisplayFields.StackPercent, '?? %');
+                mySetter(DisplayFields.StackPercent, 'unknown');
             }
 
             // Stack peak
-            if(stackInfo.stackPeak !== undefined && stackInfo.stackPeak > 0 && stackInfo.stackSize !== undefined) {
-                const peakPercent = (stackInfo.stackPeak >= 0)
-                    ? Math.round((stackInfo.stackPeak / stackInfo.stackSize) * 100)
-                    : 100;
-                mySetter(
-                    DisplayFields.StackPeak,
-                    stackInfo.stackPeak >= 0
-                        ? `${peakPercent} % (${(stackInfo.stackPeak)})`
-                        : 'OVERFLOW',
-                    peakPercent
-                );
+            if (stackInfo.stackPeak !== undefined && stackInfo.stackSize) {
+                const peakPercent = Math.trunc(100 * stackInfo.stackPeak / stackInfo.stackSize);
+                const alarm = stackInfo.stackOverrun ? ' — Stack Overrun' : '';
+                mySetter(DisplayFields.StackPeak, `${peakPercent} % (${stackInfo.stackPeak})${alarm}`, peakPercent);
             } else {
-                mySetter(DisplayFields.StackPeak, '??');
+                const unavailable = this.showStackPeaks ? 'unknown' : '';
+                mySetter(DisplayFields.StackPeak, stackInfo.stackOverrun ? 'Stack Overrun' : unavailable);
             }
 
-            /*mySetter(
-                DisplayFields.StackTopEnd,
-                stackInfo.stackTop !== undefined && stackInfo.stackEnd !== undefined
-                    ? `${RTOSCommon.hexFormat(stackInfo.stackEnd, 8, true)} .. ${RTOSCommon.hexFormat(stackInfo.stackStart, 8, true)}`
-                    : '??'
-            );*/
-            /*mySetter(
-                DisplayFields.MemSection,
-                MemBlockTypeMap.get(memBlock) ?? 'UNKNOWN'
-            );*/
+            const address = (value?: number) => value ? RTOSCommon.hexFormat(value) : 'unknown';
+            const spText = address(stackInfo.stackTop) + (stackInfo.usingSavedSP ? ' (saved)' : '');
+            mySetter(DisplayFields.StackDetails, spText, {
+                Top: [address(stackInfo.stackEnd)],
+                Limit: [address(stackInfo.stackStart)],
+                Size: [stackInfo.stackSize === undefined ? 'unknown' : `${stackInfo.stackSize} B`],
+            });
 
             const thread: RTOSCommon.RTOSThreadInfo = {
                 display: display,
                 stackInfo: stackInfo,
-                running: threadRunning,
+                running: state?.isRunning ?? false,
             };
-            this.foundThreads.push(thread);
+            foundThreads.push(thread);
             resolve();
         });
     }
-    
-    protected async getStackInfo(tcbChild: DebugProtocol.Variable[], waterMark: number, magicWord: number, frameId: number): Promise<RTOSCommon.RTOSStackInfo> {
-        const stackSize = parseInt(tcbChild.find(item => item.name === 'stack_size')?.value ?? '0') ?? 0;
-        const stackPointer = parseInt(tcbChild.find(item => item.name === 'sp')?.value ?? '0') ?? 0;
-        const stackMemAddr = parseInt(tcbChild.find(item => item.name === 'stack_mem')?.value ?? '0') ?? 0;
-        const _stackFrame = parseInt(tcbChild.find(item => item.name === 'stack_frame')?.value ?? '0') ?? 0;
-        const threadState = parseInt(tcbChild.find(item => item.name === 'state')?.value ?? '0') ?? 0;
-        const threadRunning = threadState !== undefined && threadState === 2; // Running state
-        let currStackPointer = stackPointer;
 
-        if(threadRunning) {
-            // If thread is running, then we use the current stack pointer
-            const ipsrRegStr = await this.getExprVal('$xpsr', frameId);
-            const ipsrReg = (ipsrRegStr ? parseInt(ipsrRegStr) : 0) & 0x01FF;
-            const pspRegStr = this.tzInitContextSystem_S !== undefined
-                ? await this.getExprVal('$psp_ns', frameId) 
-                : await this.getExprVal('$psp', frameId);
-            const pspReg = (pspRegStr ? parseInt(pspRegStr) : 0);
-            const currPSP  = pspReg ?? stackPointer;
-            currStackPointer = ((ipsrReg !== 0 && ipsrReg < 16)) ? (stackPointer) : (currPSP);
+    private get showStackPeaks(): boolean {
+        return this.os_Config.stack_wmark && !RTOSCommon.RTOSBase.disableStackPeaks;
+    }
+
+    protected async getStackInfo(tcbChild: DebugProtocol.Variable[], waterMark: number, magicWord: number, frameId: number): Promise<RTX5StackInfo> {
+        const stackSize = fieldNumber(tcbChild, 'stack_size');
+        const stackMemAddr = fieldNumber(tcbChild, 'stack_mem');
+        const stackEnd = stackMemAddr + stackSize;
+        if (!(stackMemAddr > 0 && stackSize > 0 && stackEnd <= 0xFFFFFFFF)) {
+            return { stackStart: 0 };
         }
+        const threadRunning = fieldNumber(tcbChild, 'state') === 2;
+        let currStackPointer = fieldNumber(tcbChild, 'sp');
+        let spSource: 'saved' | 'live' | 'unavailable' = 'saved';
 
-        // Check parameters for stack calculation
-        if(stackMemAddr === 0 || stackSize === 0 || currStackPointer === 0) {
-            return {
-                stackStart: 0,
-                stackTop: 0,
-            };
-        } 
-        
-        const stackCurrentUsed = stackSize - Math.abs(currStackPointer - stackMemAddr);
-        let stackBytes: Uint8Array | undefined;
-        let stackPeak = 0;
-
-        if(currStackPointer < stackMemAddr || currStackPointer > (stackMemAddr + stackSize)) {
-            stackPeak = -1;
-        }
-
-        // Note: Magic Word is always set!
-        if (RTOSCommon.RTOSBase.disableStackPeaks || !this.os_Config.stack_wmark) {
-            const magicWordReadExpr = `*((uint32_t *)(${RTOSCommon.hexFormat(stackMemAddr)}))`;
-            const magicWordValStr = await this.getExprVal(magicWordReadExpr, frameId);
-            const magicWordVal = magicWordValStr ? parseInt(magicWordValStr) : 0;
-            if (magicWordVal !== 0 && magicWordVal !== magicWord) {
-                stackPeak = -1;
+        if (threadRunning) {
+            const pspName = this.tzInitContextSystem_S ? 'psp_ns' : 'psp';
+            const registers = await this.readUint32Registers(frameId, ['xpsr', pspName]);
+            const xpsr = registers.get('xpsr');
+            // Some GDB adapters expose only flag text. The masked expression returns an integer.
+            const ipsr = xpsr === undefined ? await this.evaluateUint32(frameId, '($xpsr & 0x1ff)') : xpsr & 0x1ff;
+            if (ipsr === 0 || (ipsr !== undefined && ipsr >= 16)) {
+                const psp = registers.get(pspName) ?? await this.evaluateUint32(frameId, `$${pspName}`);
+                if (psp !== undefined && psp > 0 && psp <= stackEnd) {
+                    currStackPointer = psp;
+                    spSource = 'live';
+                }
+            } else if (ipsr !== undefined) {
+                spSource = 'unavailable'; // System exception. Keep the saved SP for the peak calculation only.
             }
         }
-        else {
+
+        if (!(currStackPointer > 0 && currStackPointer <= stackEnd)) {
+            return { stackStart: stackMemAddr, stackEnd, stackSize };
+        }
+
+        const free = Math.max(0, currStackPointer - stackMemAddr);
+        const stackCurrentUsed = stackEnd - currStackPointer;
+        let stackBytes: Uint8Array | undefined;
+        let stackOverrun = currStackPointer <= stackMemAddr;
+        // RTX5.scvd uses current usage when the watermark scan is unavailable.
+        let stackPeak = this.showStackPeaks ? stackCurrentUsed : undefined;
+        if (this.showStackPeaks && stackSize < 65536 && free >= 4) {
             const memArg: DebugProtocol.ReadMemoryArguments = {
                 memoryReference: RTOSCommon.hexFormat(stackMemAddr),
-                count: currStackPointer - stackMemAddr,
+                count: free,
             };
             try {
                 const stackData = await this.session.customRequest('readMemory', memArg);
-                if(stackData !== undefined && stackData.data !== undefined) {
-                    const buf = Buffer.from(stackData.data, 'base64');
-                    stackBytes = new Uint8Array(buf);
-                    if(stackPeak !== -1 && stackBytes.length >= 4) {
-                        const stackMagicWord = ( // Calculate magicWord from the first 4 bytes of stackBytes
-                            (stackBytes[0] |
-                            (stackBytes[1] << 8) |
-                            (stackBytes[2] << 16) |
-                            (stackBytes[3] << 24)) >>> 0);
-                        if (stackMagicWord !== magicWord) {
-                            stackPeak = -1; // magic word is not correct, mark overflow
-                        }
-                    }
-                    if (stackPeak !== -1) {
-                        const unused = stackBytes.slice(4).findIndex(b => b !== waterMark);
-                        stackPeak = stackSize - (unused >= 0 ? unused : stackBytes.length - 4);
+                const bytes = Buffer.from(stackData?.data ?? '', 'base64');
+                if (bytes.length >= free && !stackData.unreadableBytes &&
+                    (stackData.address === undefined || parseInt(stackData.address) === stackMemAddr)) {
+                    stackBytes = bytes.subarray(0, free);
+                    if (bytes.readUInt32LE(0) !== magicWord) {
+                        stackOverrun = true;
+                        stackPeak = stackSize;
+                    } else {
+                        const unused = stackBytes.subarray(4).findIndex(b => b !== waterMark);
+                        stackPeak = stackSize - (unused >= 0 ? unused : free - 4);
                     }
                 }
             } catch (e) {
                 console.log(e);
             }
         }
-        
-        return  {
+
+        const currentValid = spSource !== 'unavailable';
+        return {
             stackStart: stackMemAddr, // address of stack buffer, lower address
-            stackTop: currStackPointer, // current SP of thread
-            stackEnd: stackMemAddr + stackSize, // highest address, start+size
+            stackTop: currentValid ? currStackPointer : undefined, // current SP of thread
+            usingSavedSP: threadRunning && spSource === 'saved',
+            stackEnd: stackEnd, // highest address, start+size
             stackSize: stackSize, // size of stack buffer
-            stackUsed: stackCurrentUsed, // current used stack size
-            stackFree: stackSize - stackCurrentUsed, // current free stack size
+            stackUsed: currentValid ? stackCurrentUsed : undefined, // current used stack size
+            stackFree: currentValid ? free : undefined, // current free stack size
             stackPeak: stackPeak, // peak stack usage
+            stackOverrun,
             bytes: stackBytes
         };
     }
@@ -839,6 +657,7 @@ export class RTOSRTX5 extends RTOSCommon.RTOSBase {
             return htmlContent;
         } else if (this.finalThreads.length === 0) {
             htmlContent.html = `<p>No ${this.name} threads detected, perhaps RTOS not yet initialized or tasks yet to be created!</p>\n`;
+            this.lastValidHtmlContent = htmlContent;
             return htmlContent;
         }
 
